@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeSense AI: local code search</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e;
+          --accent:#2f81f7; --green:#3fb950; --red:#f85149; --code:#0b0f14; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { margin:0; font-size: 26px; } h1 span { color: var(--accent); }
+  .tag { color: var(--muted); margin: 4px 0 24px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+  label { font-size: 13px; color: var(--muted); display:block; margin-bottom:6px; }
+  .row { display:flex; gap:10px; }
+  input[type=text] { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--border);
+         border-radius:8px; padding:10px 12px; font-size:15px; }
+  input[type=text]:focus { outline:none; border-color: var(--accent); }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:10px 18px;
+           font-size:15px; cursor:pointer; white-space:nowrap; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .status { margin-top:10px; font-size:13px; color:var(--muted); min-height: 20px; }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); }
+  .bar { height:4px; background:var(--border); border-radius:2px; margin-top:8px; overflow:hidden; display:none; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition: width .3s; }
+  .opts { display:flex; gap:18px; margin-top:10px; font-size:13px; color:var(--muted); flex-wrap: wrap; }
+  .opts input { vertical-align: middle; }
+  .examples { margin-top:10px; font-size:13px; }
+  .examples a { color:var(--accent); margin-right:12px; cursor:pointer; text-decoration:none; }
+  .answer { white-space: pre-wrap; display:none; border-left: 3px solid var(--accent); }
+  .meta { color:var(--muted); font-size:13px; margin: 0 0 10px; }
+  .result { padding:0; overflow:hidden; }
+  .rhead { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; gap:10px; align-items:baseline; flex-wrap: wrap; }
+  .rname { font-weight:600; font-family: ui-monospace, Consolas, monospace; }
+  .kind { font-size:11px; text-transform:uppercase; border:1px solid var(--border); border-radius:10px; padding:1px 8px; color:var(--muted); margin-right:8px; }
+  .loc { font-family: ui-monospace, Consolas, monospace; font-size:13px; color:var(--accent); text-decoration:none; }
+  .ranks { font-size:12px; color:var(--muted); }
+  pre { margin:0; background:var(--code); padding:12px 0; overflow:auto; max-height: 360px;
+        font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  .ln { display:inline-block; width: 52px; text-align:right; padding-right:12px; color:#484f58; user-select:none; }
+  .doc { padding:8px 16px; color:var(--muted); font-size:13px; border-bottom:1px solid var(--border); }
+  footer { color:var(--muted); font-size:12px; text-align:center; margin-top:30px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Code<span>Sense</span> AI</h1>
+  <div class="tag">Ask questions about any GitHub repo in plain English. Runs 100% locally, no API keys.</div>
+
+  <div class="card">
+    <label for="repo">1. Repository (GitHub URL or local folder)</label>
+    <div class="row">
+      <input id="repo" type="text" placeholder="https://github.com/pallets/flask" value="https://github.com/pallets/flask">
+      <button id="indexBtn">Index repo</button>
+    </div>
+    <div class="bar" id="bar"><div></div></div>
+    <div class="status" id="indexStatus"></div>
+  </div>
+
+  <div class="card">
+    <label for="q">2. Ask a question</label>
+    <div class="row">
+      <input id="q" type="text" placeholder="where is the authentication logic?" disabled>
+      <button id="searchBtn" disabled>Search</button>
+    </div>
+    <div class="opts">
+      <label><input type="checkbox" id="rerank"> Rerank (more precise, slower)</label>
+      <label><input type="checkbox" id="explain"> Explain with local AI <span id="ollamaNote"></span></label>
+    </div>
+    <div class="examples" id="examples">Try:
+      <a>where is session cookie handled</a><a>how are URL routes registered</a><a>where are errors handled</a>
+    </div>
+  </div>
+
+  <div class="card answer" id="answer"></div>
+  <p class="meta" id="meta"></p>
+  <div id="results"></div>
+  <footer>Tree-sitter AST chunking · FastEmbed (bge-small) · ChromaDB · BM25 · Reciprocal Rank Fusion</footer>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let source = null, ollamaReady = false;
+
+function esc(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function setStatus(text, cls = "") { const el = $("indexStatus"); el.textContent = text; el.className = "status " + cls; }
+
+async function health() {
+  try {
+    const h = await (await fetch("/api/health")).json();
+    ollamaReady = h.ollama.available && h.ollama.model_installed;
+    $("ollamaNote").textContent = ollamaReady ? `(${h.ollama_model})`
+      : h.ollama.available ? `(run: ollama pull ${h.ollama_model})` : "(Ollama not installed, optional)";
+    $("explain").disabled = !ollamaReady;
+  } catch { }
+}
+
+async function indexRepo() {
+  source = $("repo").value.trim();
+  if (!source) return;
+  $("indexBtn").disabled = true; $("q").disabled = $("searchBtn").disabled = true;
+  $("bar").style.display = "block"; $("bar").firstElementChild.style.width = "0";
+  setStatus("Starting...");
+  const r = await fetch("/api/index", { method: "POST", headers: {"Content-Type": "application/json"},
+                                        body: JSON.stringify({ source }) });
+  if (!r.ok) { setStatus((await r.json()).detail || "Failed", "err"); $("indexBtn").disabled = false; return; }
+  poll();
+}
+
+async function poll() {
+  const s = await (await fetch("/api/index/status?source=" + encodeURIComponent(source))).json();
+  if (s.total) $("bar").firstElementChild.style.width = (100 * s.done / s.total) + "%";
+  if (s.state === "ready") {
+    setStatus(`✓ ${s.message} (${s.seconds}s)`, "ok");
+    $("bar").style.display = "none"; $("indexBtn").disabled = false;
+    $("q").disabled = $("searchBtn").disabled = false; $("q").focus();
+  } else if (s.state === "error") {
+    setStatus("✗ " + s.message, "err"); $("bar").style.display = "none"; $("indexBtn").disabled = false;
+  } else { setStatus(s.message + "..."); setTimeout(poll, 1000); }
+}
+
+function renderResults(data) {
+  $("meta").textContent = `${data.results.length} results in ${data.latency_ms} ms`;
+  $("results").innerHTML = data.results.map((r, i) => {
+    const lines = r.code.split("\n").map((l, j) =>
+      `<span class="ln">${r.start_line + j}</span>${esc(l)}`).join("\n");
+    const loc = `${r.file_path}:L${r.start_line}-L${r.end_line}`;
+    return `<div class="card result">
+      <div class="rhead">
+        <div><span class="kind">${r.kind}</span><span class="rname">[${i + 1}] ${esc(r.name)}</span></div>
+        <div>${r.url ? `<a class="loc" href="${r.url}" target="_blank">${esc(loc)} ↗</a>` : `<span class="loc">${esc(loc)}</span>`}
+          <span class="ranks"> · meaning #${r.dense_rank ?? "–"} · keyword #${r.bm25_rank ?? "–"}</span></div>
+      </div>
+      ${r.docstring ? `<div class="doc">${esc(r.docstring)}</div>` : ""}
+      <pre>${lines}</pre></div>`;
+  }).join("");
+}
+
+async function doSearch() {
+  const query = $("q").value.trim();
+  if (query.length < 2) return;
+  const body = JSON.stringify({ source, query, k: 5, rerank: $("rerank").checked });
+  const headers = {"Content-Type": "application/json"};
+  $("searchBtn").disabled = true; $("meta").textContent = "Searching...";
+  $("answer").style.display = "none"; $("answer").textContent = "";
+  try {
+    if (!$("explain").checked) {
+      const r = await fetch("/api/search", { method: "POST", headers, body });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.detail);
+      renderResults(data);
+    } else {
+      // Server-Sent Events over POST: read the stream manually.
+      const r = await fetch("/api/ask", { method: "POST", headers, body });
+      if (!r.ok) throw new Error((await r.json()).detail);
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      $("answer").style.display = "block"; $("answer").textContent = "Thinking...";
+      let first = true;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const ev = block.match(/^event: (.*)$/m)?.[1], raw = block.match(/^data: (.*)$/m)?.[1];
+          if (!ev) continue;
+          const data = JSON.parse(raw);
+          if (ev === "results") renderResults(data);
+          else if (ev === "token") { if (first) { $("answer").textContent = ""; first = false; } $("answer").textContent += data; }
+          else if (ev === "error") $("answer").textContent = "AI answer unavailable: " + data;
+        }
+      }
+    }
+  } catch (e) { $("meta").textContent = "Error: " + e.message; }
+  $("searchBtn").disabled = false;
+}
+
+$("indexBtn").onclick = indexRepo;
+$("searchBtn").onclick = doSearch;
+$("q").addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
+$("repo").addEventListener("keydown", e => { if (e.key === "Enter") indexRepo(); });
+document.querySelectorAll("#examples a").forEach(a => a.onclick = () => {
+  if ($("q").disabled) return; $("q").value = a.textContent; doSearch(); });
+health();
+</script>
+</body>
+</html>

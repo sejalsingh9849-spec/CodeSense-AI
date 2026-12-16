@@ -1,0 +1,10 @@
+[project]
+name = "codesense-ai"
+version = "1.0.0"
+description = "100% local semantic & structural code search engine powered by Tree-sitter AST, FastEmbed, ChromaDB, BM25, and RRF"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

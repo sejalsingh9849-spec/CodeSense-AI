@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.codesense/
+chroma_db/
+*.log
+.vscode/
+.idea/
