@@ -103,6 +103,7 @@ def _serialize(source: str, results: list[SearchResult]) -> list[dict]:
             "file_path": c.file_path, "start_line": c.start_line, "end_line": c.end_line,
             "kind": c.kind, "name": c.name, "signature": c.signature,
             "docstring": c.docstring[:300], "code": c.code,
+            "language": c.language,
             "score": round(r.score, 5), "dense_rank": r.dense_rank, "bm25_rank": r.bm25_rank,
             "url": _blob_url(source, c.file_path, c.start_line, c.end_line),
         })

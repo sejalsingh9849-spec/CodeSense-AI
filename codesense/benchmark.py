@@ -41,6 +41,44 @@ class EvalCase:
 
 
 BENCHMARK_REPO = "https://github.com/pallets/flask"
+STAYSCAPE_BENCHMARK_REPO = (
+    "https://github.com/sejalsingh9849-spec/StayScape"
+)
+
+# Separate JavaScript benchmark. These ground-truth symbols belong to
+# StayScape itself; none of Flask's Python symbols are reused here.
+STAYSCAPE_BENCHMARK: list[EvalCase] = [
+    EvalCase(
+        "connect to MongoDB and start the Express application",
+        "app.js",
+        "main",
+    ),
+    EvalCase(
+        "initialize the database with sample listing data",
+        "init/index.js",
+        "initDB",
+    ),
+    EvalCase(
+        "custom Express error carrying a status code and message",
+        "utils/ExpressError.js",
+        "ExpressError",
+    ),
+    EvalCase(
+        "Mongoose listing schema with title description image price location",
+        "models/listing.js",
+        "<module>",
+    ),
+    EvalCase(
+        "Express routes to list create update and delete listings",
+        "app.js",
+        "<module>",
+    ),
+    EvalCase(
+        "wrap async route handlers and forward errors to next middleware",
+        "utils/wrapAsync.js",
+        "<module>",
+    ),
+]
 
 # 25 realistic developer queries (15 natural-language conceptual + 10 structural/mixed)
 FLASK_BENCHMARK: list[EvalCase] = [
@@ -192,6 +230,121 @@ def evaluate_mode(name: str, search_fn, cases: list[tuple[EvalCase, CodeChunk]])
     }
 
 
+def _resolve_eval_cases(
+    chunks: list[CodeChunk], cases: list[EvalCase]
+) -> list[tuple[EvalCase, CodeChunk]]:
+    by_key: dict[tuple[str, str], CodeChunk] = {}
+    for c in chunks:
+        key = (c.file_path, c.name)
+        prev = by_key.get(key)
+        if prev is None or (c.end_line - c.start_line) > (prev.end_line - prev.start_line):
+            by_key[key] = c
+
+    resolved: list[tuple[EvalCase, CodeChunk]] = []
+    for case in cases:
+        gt = by_key.get((case.file, case.symbol))
+        if gt is None:
+            raise KeyError(
+                f"Ground truth symbol not found: {case.file}::{case.symbol}"
+            )
+        resolved.append((case, gt))
+    return resolved
+
+
+def _validate_stayscape(repo, chunks: list[CodeChunk]) -> tuple[list[str], list[CodeChunk], list[CodeChunk]]:
+    js_files = [f.path for f in repo.files if f.language == "javascript"]
+    if not js_files:
+        raise AssertionError("StayScape: no .js files were collected")
+    if any(f.language == "python" for f in repo.files):
+        raise AssertionError("StayScape: benchmark should not require Python files")
+
+    if not any(c.name == "main" and c.file_path == "app.js" for c in chunks):
+        raise AssertionError("StayScape: JavaScript function `main` was not extracted")
+    if not any(c.name == "ExpressError" and c.kind == "class" for c in chunks):
+        raise AssertionError("StayScape: JavaScript class `ExpressError` was not extracted")
+
+    route_chunks = [
+        c for c in chunks
+        if c.file_path == "app.js"
+        and "app.get(" in c.code
+        and "/listings" in c.code
+    ]
+    if not route_chunks:
+        raise AssertionError("StayScape: Express routes were not indexed")
+
+    model_chunks = [
+        c for c in chunks
+        if c.file_path == "models/listing.js"
+        and "mongoose.model" in c.code
+        and "Schema" in c.code
+    ]
+    if not model_chunks:
+        raise AssertionError("StayScape: Mongoose model was not indexed")
+
+    return js_files, route_chunks, model_chunks
+
+
+def run_stayscape_benchmark() -> list[dict]:
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    repo = load_repo(STAYSCAPE_BENCHMARK_REPO)
+    ast_chunks = chunk_repo(repo.files)
+    js_files, route_chunks, model_chunks = _validate_stayscape(repo, ast_chunks)
+    resolved = _resolve_eval_cases(ast_chunks, STAYSCAPE_BENCHMARK)
+
+    print(
+        f"\nBenchmarking on {repo.name} ({len(repo.files)} files, "
+        f"{len(js_files)} JS files, {len(resolved)} queries)"
+    )
+    print(
+        f"Express route chunks: {len(route_chunks)} | "
+        f"Mongoose model chunks: {len(model_chunks)}"
+    )
+    get_embedder()
+
+    ast_index = CodeIndex(repo.name, ast_chunks, namespace="repo")
+    naive_chunks = _to_raw_chunks(
+        naive_chunk_repo(repo.files, size=600, overlap=60)
+    )
+    print(f"AST chunks: {len(ast_chunks)} | Naive 600-char chunks: {len(naive_chunks)}")
+    naive_index = CodeIndex(
+        repo.name, naive_chunks, namespace="stayscape_naive600"
+    )
+
+    modes = [
+        ("Naive 600-char + Dense", lambda q, k: _dense_only(naive_index, q, k)),
+        ("Tree-sitter AST + BM25", lambda q, k: _bm25_only(ast_index, q, k)),
+        ("Tree-sitter AST + Dense", lambda q, k: _dense_only(ast_index, q, k)),
+        ("CodeSense Hybrid (AST+RRF)", lambda q, k: _hybrid(ast_index, q, k)),
+    ]
+    rows = [evaluate_mode(name, fn, resolved) for name, fn in modes]
+
+    print("\n" + "-" * 86)
+    print(f"{'Pipeline':<28} {'R@1':>7} {'R@3':>7} {'R@5':>7} {'MRR@5':>8} {'Integrity':>11} {'p50 ms':>9}")
+    print("-" * 86)
+    for r in rows:
+        print(
+            f"{r['name']:<28} "
+            f"{r['recall@1']:>6.1f}% "
+            f"{r['recall@3']:>6.1f}% "
+            f"{r['recall@5']:>6.1f}% "
+            f"{r['mrr@5']:>8.3f} "
+            f"{r['integrity']:>10.1f}% "
+            f"{r['p50_ms']:>8.1f}"
+        )
+    print("-" * 86 + "\n")
+
+    # Confirm hybrid search returns a chunk overlapping the expected file/range.
+    for case, gt in resolved:
+        preds = _hybrid(ast_index, case.query, 5)
+        if not any(_overlaps(ch, gt) for ch in preds):
+            raise AssertionError(
+                f"StayScape search did not return {case.file}::{case.symbol} "
+                f"(expected lines {gt.start_line}-{gt.end_line}) for query: {case.query}"
+            )
+
+    return rows
+
+
 def run_benchmark() -> list[dict]:
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     repo = load_repo(BENCHMARK_REPO)
@@ -247,4 +400,9 @@ def run_benchmark() -> list[dict]:
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    import sys
+
+    if "--stayscape" in sys.argv:
+        run_stayscape_benchmark()
+    else:
+        run_benchmark()

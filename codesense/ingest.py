@@ -22,7 +22,66 @@ SKIP_DIRS = {
     ".git", "__pycache__", "node_modules", "venv", ".venv", "env",
     "build", "dist", ".tox", ".mypy_cache", ".pytest_cache", "site-packages",
 }
-SUPPORTED_EXTENSIONS = {".py"}  # Python first; Tree-sitter makes adding more easy.
+LANGUAGE_EXTENSIONS = {
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".java": "java",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".cc": "cpp",
+    ".cs": "c_sharp",
+    ".go": "go",
+    ".rs": "rust",
+    ".php": "php",
+    ".rb": "ruby",
+    ".swift": "swift",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".scala": "scala",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".scss": "scss",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".sh": "bash",
+    ".sql": "sql",
+    ".vue": "vue",
+    ".svelte": "svelte",
+    ".dart": "dart",
+    ".lua": "lua",
+    ".ex": "elixir",
+    ".exs": "elixir",
+    ".erl": "erlang",
+    ".hs": "haskell",
+    ".ml": "ocaml",
+    ".pl": "perl",
+    ".r": "r",
+    ".R": "r",
+    ".jl": "julia",
+    ".toml": "toml",
+    ".xml": "xml",
+    ".md": "markdown",
+    ".mdx": "markdown",
+}
+
+SPECIAL_FILENAMES = {
+    "Dockerfile": "dockerfile",
+    "Makefile": "make",
+    "Jenkinsfile": "groovy",
+    ".gitignore": "gitignore",
+    ".dockerignore": "gitignore",
+}
+
+MAX_FILE_BYTES = 1_000_000.
 MAX_FILE_BYTES = 1_000_000      # Skip huge generated files.
 
 GITHUB_RE = re.compile(
@@ -34,6 +93,7 @@ GITHUB_RE = re.compile(
 class SourceFile:
     path: str      # path relative to repo root, e.g. "fastapi/security/oauth2.py"
     content: str
+    language: str = "text"
 
 
 @dataclass
@@ -85,21 +145,46 @@ def download_github_repo(owner: str, repo: str, ref: str = "HEAD", refresh: bool
 
 
 def collect_files(root: Path) -> list[SourceFile]:
-    """Walk the repo and keep only supported, readable, reasonably sized files."""
+    """Collect supported text/source files from any repository."""
     files: list[SourceFile] = []
+
     for p in root.rglob("*"):
-        if not p.is_file() or p.suffix not in SUPPORTED_EXTENSIONS:
+        if not p.is_file():
             continue
+
         rel = p.relative_to(root)
-        if any(part in SKIP_DIRS for part in rel.parts):
+
+        if any(part.lower() in SKIP_DIRS for part in rel.parts):
             continue
-        if p.stat().st_size > MAX_FILE_BYTES:
+
+        language = (
+            SPECIAL_FILENAMES.get(p.name)
+            or LANGUAGE_EXTENSIONS.get(p.suffix.lower())
+        )
+
+        if language is None:
             continue
+
         try:
+            if p.stat().st_size > MAX_FILE_BYTES:
+                continue
+
             content = p.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+
+        except (UnicodeDecodeError, OSError):
             continue
-        files.append(SourceFile(path=rel.as_posix(), content=content))
+
+        if not content.strip():
+            continue
+
+        files.append(
+            SourceFile(
+                path=rel.as_posix(),
+                content=content,
+                language=language,
+            )
+        )
+
     return sorted(files, key=lambda f: f.path)
 
 
@@ -122,6 +207,6 @@ if __name__ == "__main__":
     import sys, time
     t = time.perf_counter()
     r = load_repo(sys.argv[1])
-    print(f"{r.name}: {len(r.files)} Python files in {time.perf_counter() - t:.1f}s")
+    print(f"{r.name}: {len(r.files)} files in {time.perf_counter() - t:.1f}s")
     for f in r.files[:10]:
         print("  ", f.path)

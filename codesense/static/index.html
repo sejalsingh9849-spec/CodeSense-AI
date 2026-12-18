@@ -128,9 +128,10 @@ function renderResults(data) {
     const lines = r.code.split("\n").map((l, j) =>
       `<span class="ln">${r.start_line + j}</span>${esc(l)}`).join("\n");
     const loc = `${r.file_path}:L${r.start_line}-L${r.end_line}`;
-    return `<div class="card result">
+    const lang = r.language ? `<span class="kind">${esc(r.language)}</span>` : "";
+    return `<div class="card result" data-language="${esc(r.language || "")}">
       <div class="rhead">
-        <div><span class="kind">${r.kind}</span><span class="rname">[${i + 1}] ${esc(r.name)}</span></div>
+        <div><span class="kind">${r.kind}</span>${lang}<span class="rname">[${i + 1}] ${esc(r.name)}</span></div>
         <div>${r.url ? `<a class="loc" href="${r.url}" target="_blank">${esc(loc)} ↗</a>` : `<span class="loc">${esc(loc)}</span>`}
           <span class="ranks"> · meaning #${r.dense_rank ?? "–"} · keyword #${r.bm25_rank ?? "–"}</span></div>
       </div>

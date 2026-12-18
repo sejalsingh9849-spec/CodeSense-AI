@@ -107,6 +107,11 @@ class CodeIndex:
                  progress=None, namespace: str = "repo"):
         """progress: optional callback(done, total) while embedding.
         namespace: separates indexes built with different chunking (used by the benchmark)."""
+        if not chunks:
+            raise ValueError(
+                "No indexable code chunks found in this repository. "
+                "Check whether the repository contains supported source files."
+            )
         self.repo_name = repo_name
         self.chunks = chunks
         self._progress = progress
@@ -152,6 +157,7 @@ class CodeIndex:
         h = hashlib.sha1(EMBED_MODEL.encode())
         for c in self.chunks:
             h.update(c.id.encode())
+            h.update(c.language.encode())
             h.update(c.code.encode())
         return h.hexdigest()
 
@@ -177,7 +183,15 @@ class CodeIndex:
             coll.add(
                 ids=[c.id for c in part],
                 embeddings=[v.tolist() for v in vectors[i:i + batch]],
-                metadatas=[{"file_path": c.file_path, "kind": c.kind} for c in part],
+                metadatas=[
+                    {
+                        "file_path": c.file_path,
+                        "kind": c.kind,
+                        "language": c.language,
+                        "name": c.name,
+                    }
+                    for c in part
+                ],
             )
 
     # ---------- retrieval ----------
@@ -234,8 +248,13 @@ class CodeIndex:
 def build_index(source: str, progress=None) -> CodeIndex:
     _log(f"Loading repo: {source}")
     repo = load_repo(source)
-    _log(f"{len(repo.files)} Python files found, chunking...")
+    _log(f"{len(repo.files)} source files found, chunking...")
     chunks = chunk_repo(repo.files)
+    if not chunks:
+        raise ValueError(
+            "No indexable code chunks found in this repository. "
+            "Check whether the repository contains supported source files."
+        )
     _log(f"{len(chunks)} chunks, building index...")
     return CodeIndex(repo.name, chunks, progress=progress)
 

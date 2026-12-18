@@ -45,8 +45,11 @@ def build_prompt(query: str, results: list[SearchResult]) -> str:
     for i, r in enumerate(results, 1):
         c = r.chunk
         code = c.code if len(c.code) <= MAX_CODE_CHARS else c.code[:MAX_CODE_CHARS] + "\n# ... (truncated)"
-        parts.append(f"[{i}] {c.file_path}:L{c.start_line}-L{c.end_line} ({c.kind} {c.name})\n"
-                     f"```python\n{code}\n```")
+        parts.append(
+            f"[{i}] {c.file_path}:L{c.start_line}-L{c.end_line} "
+            f"({c.kind} {c.name})\n"
+            f"```{c.language}\n{code}\n```"
+        )
     return "Sources:\n\n" + "\n\n".join(parts) + f"\n\nQuestion: {query}"
 
 
