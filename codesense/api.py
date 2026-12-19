@@ -69,9 +69,10 @@ def _run_job(job: Job):
             job.state, job.message = "indexing", "Downloading and parsing repo"
             job.index = build_index(job.source, progress=progress)
             job.total = job.done = len(job.index.chunks)
+            n_langs = len(job.index.language_counts())
             job.state = "ready"
             job.message = ("Loaded from cache" if job.index.was_cached else "Indexed") + \
-                          f": {len(job.index.chunks)} chunks"
+                          f": {len(job.index.chunks)} chunks across {n_langs} language{'s' if n_langs != 1 else ''}"
         except Exception as e:  # surface any failure (bad URL, private repo, network)
             job.state, job.message = "error", str(e)
         finally:
@@ -122,6 +123,7 @@ class SearchRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=500)
     k: int = Field(5, ge=1, le=20)
     rerank: bool = False
+    language: str | None = Field(None, description="Optional language filter, e.g. 'python' or 'javascript'")
 
 
 # ---------- routes ----------
@@ -153,16 +155,18 @@ def index_status(source: str):
     job = _jobs.get(repo_key(source))
     if job is None:
         raise HTTPException(404, "Unknown repo. POST /api/index first.")
+    langs = job.index.language_counts() if (job.state == "ready" and job.index) else {}
     return {"state": job.state, "message": job.message, "done": job.done,
-            "total": job.total, "seconds": job.seconds}
+            "total": job.total, "seconds": job.seconds, "languages": langs}
 
 
 @app.post("/api/search")
 def search(req: SearchRequest):
     index = _get_ready_index(req.source)
     t = time.perf_counter()
-    results = index.search(req.query, k=req.k, rerank=req.rerank)
-    return {"query": req.query, "latency_ms": round((time.perf_counter() - t) * 1000, 1),
+    results = index.search(req.query, k=req.k, rerank=req.rerank, language=req.language)
+    return {"query": req.query, "language": req.language,
+            "latency_ms": round((time.perf_counter() - t) * 1000, 1),
             "results": _serialize(req.source, results)}
 
 
@@ -173,7 +177,7 @@ def ask(req: SearchRequest):
 
     def events():
         t = time.perf_counter()
-        results = index.search(req.query, k=req.k, rerank=req.rerank)
+        results = index.search(req.query, k=req.k, rerank=req.rerank, language=req.language)
         payload = {"latency_ms": round((time.perf_counter() - t) * 1000, 1),
                    "results": _serialize(req.source, results)}
         yield f"event: results\ndata: {json.dumps(payload)}\n\n"

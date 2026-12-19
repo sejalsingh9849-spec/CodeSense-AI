@@ -17,7 +17,7 @@ from codesense.chunker import (
     chunk_repo,
 )
 from codesense.ingest import SourceFile, collect_files, parse_github_url
-from codesense.search import CodeIndex, build_index, tokenize
+from codesense.search import CodeIndex, _is_secondary, build_index, tokenize
 
 
 def test_parse_github_url():
@@ -430,3 +430,139 @@ def test_end_to_end_api_search_and_sse(tmp_path: Path):
     assert ask.status_code == 200
     assert "event: results" in ask.text
     assert "connect_postgres" in ask.text
+
+
+def test_skips_lockfiles_gitignore_and_minified_bundles(tmp_path: Path):
+    (tmp_path / "app.js").write_text("function run() { return 1; }\n", encoding="utf-8")
+    (tmp_path / "view.ejs").write_text("<h1><%= title %></h1>\n", encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (tmp_path / "yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (tmp_path / "vendor.min.js").write_text("var a=1;", encoding="utf-8")
+    (tmp_path / "huge_oneline.js").write_text("var x=" + ("1+" * 2000) + "0;", encoding="utf-8")
+
+    paths = {f.path for f in collect_files(tmp_path)}
+    assert paths == {"app.js", "view.ejs"}
+
+
+def test_commonjs_exports_express_routes_and_exact_line_numbers():
+    wrap = SourceFile(
+        path="utils/wrapAsync.js",
+        language="javascript",
+        content="module.exports = (fn) => {\n  return (req, res, next) => fn(req, res, next).catch(next);\n};\n",
+    )
+    wrap_chunks = chunk_file(wrap)
+    assert len(wrap_chunks) == 1
+    assert wrap_chunks[0].kind == "function"
+    assert wrap_chunks[0].name == "wrapAsync"
+
+    express_app = SourceFile(
+        path="app.js",
+        language="javascript",
+        content=(
+            'const express = require("express");\n'
+            "const app = express();\n"
+            'const MONGO = "mongodb://localhost/test";\n\n'
+            "async function connectDB() {\n  return MONGO;\n}\n\n"
+            "// List all items\n"
+            'app.get("/items", async (req, res) => {\n  res.json([]);\n});\n\n'
+            'app.delete("/items/:id", async (req, res) => {\n  res.sendStatus(204);\n});\n'
+        ),
+    )
+    chunks = chunk_file(express_app)
+    by_name = {c.name: c for c in chunks}
+    assert "GET /items" in by_name
+    assert by_name["GET /items"].kind == "route"
+    assert by_name["GET /items"].docstring == "List all items"
+    assert "DELETE /items/:id" in by_name
+    assert any("require(" in imp for imp in by_name["GET /items"].imports)
+
+    # Every chunk's line count must match its [start_line, end_line] span so UI line numbers never drift
+    for c in chunks:
+        assert len(c.code.splitlines()) == c.end_line - c.start_line + 1
+
+
+def test_ts_class_arrow_methods_and_java_rust_doc_comments():
+    ts_code = (
+        "export class AuthController {\n"
+        + "\n".join(f"  m{i} = async () => {i};" for i in range(MAX_CHUNK_LINES + 5))
+        + "\n}\n"
+    )
+    ts_chunks = chunk_file(SourceFile(path="auth.ts", language="typescript", content=ts_code))
+    assert all(c.kind == "method" for c in ts_chunks)
+    assert ts_chunks[0].name == "AuthController.m0"
+
+    java_code = (
+        "public class Auth {\n"
+        "  /** Validates JWT signature and expiry. */\n"
+        "  public boolean verify(String token) { return true; }\n"
+        "}\n"
+    )
+    # Force method inspection on single class or standalone method
+    rust_code = (
+        "/// Hash password with Argon2.\n"
+        "#[inline]\n"
+        "pub fn hash_password(raw: &str) -> String { raw.to_string() }\n"
+    )
+    rust_chunks = chunk_file(SourceFile(path="auth.rs", language="rust", content=rust_code))
+    assert rust_chunks[0].name == "hash_password"
+    assert "Argon2" in rust_chunks[0].docstring
+    assert "#[inline]" in rust_chunks[0].code
+
+    java_big = (
+        "public class Auth {\n  /** Validates JWT. */\n  public boolean verify() { return true; }\n"
+        + "\n".join(f"  public int f{i}() {{ return {i}; }}" for i in range(MAX_CHUNK_LINES + 5))
+        + "\n}\n"
+    )
+    java_chunks = chunk_file(SourceFile(path="Auth.java", language="java", content=java_big))
+    verify = next(c for c in java_chunks if c.name == "Auth.verify")
+    assert "Validates JWT" in verify.docstring
+
+
+def test_markdown_sections_and_json_bounded_fragments():
+    md = "# Intro\nWelcome here.\n\n## Authentication\nUse bearer JWT tokens.\n"
+    md_chunks = chunk_file(SourceFile(path="README.md", language="markdown", content=md))
+    assert [c.kind for c in md_chunks] == ["section", "section"]
+    assert md_chunks[1].name == "Authentication"
+
+    big_json = "{\n" + ",\n".join(f'  "k{i}": {i}' for i in range(200)) + "\n}\n"
+    json_chunks = chunk_file(SourceFile(path="config.json", language="json", content=big_json))
+    assert len(json_chunks) >= 3
+    assert all(c.kind == "fragment" for c in json_chunks)
+
+
+def test_polyglot_secondary_detection_and_language_filter_api(tmp_path: Path):
+    assert _is_secondary("src/__tests__/auth.tsx")
+    assert _is_secondary("src/auth.spec.ts")
+    assert _is_secondary("src/auth.test.js")
+    assert _is_secondary("pkg/server_test.go")
+    assert _is_secondary("src/AuthServiceTest.java")
+    assert not _is_secondary("src/auth/service.ts")
+
+    (tmp_path / "auth.py").write_text(
+        "def verify_token(tok: str) -> bool:\n    '''Validate JWT token in Python.'''\n    return bool(tok)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "auth.js").write_text(
+        "function verifyTokenJS(tok) {\n  // Validate JWT token in JavaScript\n  return Boolean(tok);\n}\n",
+        encoding="utf-8",
+    )
+
+    client = TestClient(app)
+    source = str(tmp_path)
+    client.post("/api/index", json={"source": source})
+    for _ in range(60):
+        st = client.get("/api/index/status", params={"source": source}).json()
+        if st["state"] == "ready":
+            break
+        time.sleep(0.2)
+    assert st["state"] == "ready"
+    assert st["languages"] == {"javascript": 1, "python": 1}
+
+    js_only = client.post(
+        "/api/search",
+        json={"source": source, "query": "validate JWT token", "language": "javascript"},
+    ).json()["results"]
+    assert len(js_only) == 1
+    assert js_only[0]["language"] == "javascript"
+    assert js_only[0]["name"] == "verifyTokenJS"

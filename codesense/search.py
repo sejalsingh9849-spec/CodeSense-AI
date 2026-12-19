@@ -1,11 +1,12 @@
-"""Phase 3: Hybrid search engine.
+"""Phase 3: Multi-language Hybrid Search Engine.
 
 Two retrievers, fused into one ranking:
   1. Dense (meaning):   FastEmbed bge-small embeddings stored in ChromaDB.
                         Finds "where is login handled?" even if the code says `authenticate`.
   2. Sparse (keywords): BM25 over code-aware tokens.
-                        Finds exact identifiers like `verify_jwt_token`.
-  3. Fusion:            Reciprocal Rank Fusion (RRF) merges both rankings.
+                        Finds exact identifiers like `verifyJWTToken` or `add_url_rule`.
+  3. Fusion:            Reciprocal Rank Fusion (RRF) merges both rankings, with
+                        polyglot test/doc prioritization and optional language filtering.
   4. Rerank (optional): local cross-encoder re-scores the top candidates.
 
 Everything runs locally on CPU. No API keys.
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,16 +32,34 @@ INDEX_DIR = Path.home() / ".codesense" / "index"
 MODEL_DIR = Path.home() / ".codesense" / "models"   # permanent (default is Temp, which Windows cleans)
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
-RRF_K = 60            # standard constant from the original RRF paper
-CANDIDATES = 30       # how many results each retriever contributes
-SECONDARY_PENALTY = 0.6  # score multiplier for tests/examples/docs
+RRF_K = 60                # standard constant from the original RRF paper
+CANDIDATES = 30           # how many results each retriever contributes
+SECONDARY_PENALTY = 0.6   # score multiplier for tests/examples across all languages
+DOC_CONFIG_PENALTY = 0.65 # score multiplier for markdown/json/yaml unless asked
+MAX_EMBED_CHARS = 2400    # bge-small max window is 512 tokens (~2k chars)
+
+_SECONDARY_DIRS = {
+    "tests", "test", "__tests__", "__mocks__", "spec", "specs",
+    "examples", "example", "docs", "doc", "benchmarks", "fixtures", "e2e",
+}
+
+_TEST_FILE_RE = re.compile(
+    r"(^test_.*|.*_test\.[a-z0-9]+$|.*_spec\.[a-z0-9]+$|"
+    r".*\.(test|spec)\.[a-z0-9]+$|.*tests?\.(java|kt|cs|scala|swift)$|^conftest\.py$)",
+    re.IGNORECASE,
+)
+
+_DOC_CONFIG_LANGS = {"markdown", "json", "yaml", "toml", "xml"}
 
 
 def _is_secondary(path: str) -> bool:
+    """Detect test, spec, mock, example, or doc paths across Python, JS/TS, Go, Java, Rust, Ruby, C#."""
     parts = path.lower().split("/")
     name = parts[-1]
-    return (any(p in ("tests", "test", "examples", "example", "docs") for p in parts[:-1])
-            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py")
+    if any(p in _SECONDARY_DIRS for p in parts[:-1]):
+        return True
+    return bool(_TEST_FILE_RE.match(name))
+
 
 _embedder: TextEmbedding | None = None
 _reranker = None
@@ -104,15 +124,18 @@ class SearchResult:
 
 class CodeIndex:
     def __init__(self, repo_name: str, chunks: list[CodeChunk],
-                 progress=None, namespace: str = "repo"):
+                 progress=None, namespace: str = "repo",
+                 repo_id: str | None = None):
         """progress: optional callback(done, total) while embedding.
-        namespace: separates indexes built with different chunking (used by the benchmark)."""
+        namespace: separates indexes built with different chunking (used by the benchmark).
+        repo_id: canonical key so local folders with identical basenames don't collide."""
         if not chunks:
             raise ValueError(
                 "No indexable code chunks found in this repository. "
                 "Check whether the repository contains supported source files."
             )
         self.repo_name = repo_name
+        self.repo_id = repo_id or repo_name
         self.chunks = chunks
         self._progress = progress
         self._make_ids_unique()
@@ -124,7 +147,7 @@ class CodeIndex:
         # Dense index: persisted in ChromaDB, rebuilt only if the code changed.
         INDEX_DIR.mkdir(parents=True, exist_ok=True)
         client = chromadb.PersistentClient(path=str(INDEX_DIR))
-        coll_name = namespace + "_" + hashlib.sha1(repo_name.encode()).hexdigest()[:16]
+        coll_name = namespace + "_" + hashlib.sha1(self.repo_id.encode()).hexdigest()[:16]
         fingerprint = self._fingerprint()
         try:
             coll = client.get_collection(coll_name)
@@ -145,6 +168,11 @@ class CodeIndex:
             self.was_cached = True
         self.collection = coll
 
+    def language_counts(self) -> dict[str, int]:
+        """Return chunk counts per language, sorted most-frequent first."""
+        counts = Counter(c.language for c in self.chunks)
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
     def _make_ids_unique(self):
         seen: dict[str, int] = {}
         for c in self.chunks:
@@ -162,7 +190,7 @@ class CodeIndex:
         return h.hexdigest()
 
     def _embed_and_store(self, coll):
-        texts = [c.embedding_text() for c in self.chunks]
+        texts = [c.embedding_text()[:MAX_EMBED_CHARS] for c in self.chunks]
         embedder = get_embedder()
         # Sort by length so each batch has similar-sized texts: a batch is padded
         # to its longest member, so one huge class would slow down the whole batch.
@@ -196,37 +224,67 @@ class CodeIndex:
 
     # ---------- retrieval ----------
 
-    def _dense(self, query: str, n: int) -> list[str]:
+    def _dense(self, query: str, n: int, language: str | None = None) -> list[str]:
+        if language:
+            pool_size = sum(1 for c in self.chunks if c.language == language)
+            if pool_size == 0:
+                return []
+            qvec = next(iter(get_embedder().query_embed([query])))
+            res = self.collection.query(
+                query_embeddings=[qvec.tolist()],
+                n_results=min(n, pool_size),
+                where={"language": language},
+            )
+            return res["ids"][0]
+
         qvec = next(iter(get_embedder().query_embed([query])))
         res = self.collection.query(query_embeddings=[qvec.tolist()],
                                     n_results=min(n, len(self.chunks)))
         return res["ids"][0]
 
-    def _sparse(self, query: str, n: int) -> list[str]:
+    def _sparse(self, query: str, n: int, language: str | None = None) -> list[str]:
         q = tokenize(query)
         if not q:
             return []
         scores = self.bm25.get_scores(q)
-        top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:n]
-        return [self.chunks[i].id for i in top if scores[i] > 0]
+        indices = [
+            i for i in range(len(scores))
+            if scores[i] > 0 and (language is None or self.chunks[i].language == language)
+        ]
+        top = sorted(indices, key=lambda i: scores[i], reverse=True)[:n]
+        return [self.chunks[i].id for i in top]
 
-    def search(self, query: str, k: int = 5, rerank: bool = False) -> list[SearchResult]:
-        """Hybrid search. rerank=True adds a cross-encoder pass: more precise,
-        but slower on low-end CPUs, so it's opt-in."""
-        dense_ids = self._dense(query, CANDIDATES)
-        sparse_ids = self._sparse(query, CANDIDATES)
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        rerank: bool = False,
+        language: str | None = None,
+    ) -> list[SearchResult]:
+        """Hybrid search with optional language filter and cross-encoder reranking."""
+        lang_filter = language.strip().lower() if language else None
+        dense_ids = self._dense(query, CANDIDATES, language=lang_filter)
+        sparse_ids = self._sparse(query, CANDIDATES, language=lang_filter)
 
         # Reciprocal Rank Fusion: score = sum of 1 / (60 + rank) across lists.
-        # Uses ranks, not raw scores, so cosine and BM25 scales never need tuning.
         fused: dict[str, float] = {}
         for ids in (dense_ids, sparse_ids):
             for rank, cid in enumerate(ids, start=1):
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank)
-        # Prefer real source over tests/examples/docs unless the user asks for them.
-        if not re.search(r"\b(test|tests|example|examples|docs?)\b", query.lower()):
-            for cid in fused:
-                if _is_secondary(self.by_id[cid].file_path):
-                    fused[cid] *= SECONDARY_PENALTY
+
+        q_lower = query.lower()
+        wants_tests = bool(re.search(r"\b(tests?|specs?|mocks?|examples?|docs?)\b", q_lower))
+        wants_docs = bool(re.search(
+            r"\b(readme|docs?|markdown|config|package\.json|yaml|yml|toml|json|setup|install)\b",
+            q_lower,
+        ))
+        for cid in fused:
+            ch = self.by_id[cid]
+            if not wants_tests and _is_secondary(ch.file_path):
+                fused[cid] *= SECONDARY_PENALTY
+            elif not wants_docs and lang_filter is None and ch.language in _DOC_CONFIG_LANGS:
+                fused[cid] *= DOC_CONFIG_PENALTY
+
         ranked = sorted(fused, key=fused.get, reverse=True)
 
         d_rank = {cid: i for i, cid in enumerate(dense_ids, 1)}
@@ -255,8 +313,8 @@ def build_index(source: str, progress=None) -> CodeIndex:
             "No indexable code chunks found in this repository. "
             "Check whether the repository contains supported source files."
         )
-    _log(f"{len(chunks)} chunks, building index...")
-    return CodeIndex(repo.name, chunks, progress=progress)
+    _log(f"{len(chunks)} chunks across {len({c.language for c in chunks})} languages, building index...")
+    return CodeIndex(repo.name, chunks, progress=progress, repo_id=repo.repo_id)
 
 
 if __name__ == "__main__":
@@ -272,7 +330,8 @@ if __name__ == "__main__":
     index = build_index(args[0])
     t1 = time.perf_counter()
     status = "loaded from cache" if index.was_cached else "built"
-    print(f"Index {status}: {len(index.chunks)} chunks in {t1 - t0:.1f}s\n")
+    print(f"Index {status}: {len(index.chunks)} chunks in {t1 - t0:.1f}s")
+    print(f"Languages: {index.language_counts()}\n")
 
     get_embedder()  # load model before timing queries
     if use_rerank:
@@ -286,5 +345,5 @@ if __name__ == "__main__":
         for i, r in enumerate(results, 1):
             c = r.chunk
             print(f"  {i}. {c.file_path}:L{c.start_line}-L{c.end_line}  "
-                  f"[{c.kind}] {c.name}  (dense #{r.dense_rank}, bm25 #{r.bm25_rank})")
+                  f"[{c.language}:{c.kind}] {c.name}  (dense #{r.dense_rank}, bm25 #{r.bm25_rank})")
         print()

@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CodeSense AI: local code search</title>
+<title>CodeSense AI — Polyglot Semantic Code Search</title>
 <style>
   :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e;
-          --accent:#2f81f7; --green:#3fb950; --red:#f85149; --code:#0b0f14; }
+          --accent:#2f81f7; --green:#3fb950; --red:#f85149; --code:#0b0f14; --lang:#a371f7; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text);
          font:15px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
@@ -26,6 +26,11 @@
   .status.ok { color: var(--green); } .status.err { color: var(--red); }
   .bar { height:4px; background:var(--border); border-radius:2px; margin-top:8px; overflow:hidden; display:none; }
   .bar > div { height:100%; width:0; background:var(--accent); transition: width .3s; }
+  .langs { display:none; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  .pill { font-size:12px; padding:3px 10px; border-radius:14px; border:1px solid var(--border);
+          background:var(--bg); color:var(--muted); cursor:pointer; user-select:none; }
+  .pill:hover { border-color:var(--accent); color:var(--text); }
+  .pill.active { background:rgba(47,129,247,.18); border-color:var(--accent); color:var(--text); font-weight:600; }
   .opts { display:flex; gap:18px; margin-top:10px; font-size:13px; color:var(--muted); flex-wrap: wrap; }
   .opts input { vertical-align: middle; }
   .examples { margin-top:10px; font-size:13px; }
@@ -33,11 +38,14 @@
   .answer { white-space: pre-wrap; display:none; border-left: 3px solid var(--accent); }
   .meta { color:var(--muted); font-size:13px; margin: 0 0 10px; }
   .result { padding:0; overflow:hidden; }
-  .rhead { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; gap:10px; align-items:baseline; flex-wrap: wrap; }
+  .rhead { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; gap:10px; align-items:center; flex-wrap: wrap; }
   .rname { font-weight:600; font-family: ui-monospace, Consolas, monospace; }
-  .kind { font-size:11px; text-transform:uppercase; border:1px solid var(--border); border-radius:10px; padding:1px 8px; color:var(--muted); margin-right:8px; }
+  .kind { font-size:11px; text-transform:uppercase; border:1px solid var(--border); border-radius:10px; padding:1px 8px; color:var(--muted); margin-right:6px; }
+  .lang-badge { font-size:11px; border:1px solid rgba(163,113,247,.4); color:var(--lang); border-radius:10px; padding:1px 8px; margin-right:8px; }
   .loc { font-family: ui-monospace, Consolas, monospace; font-size:13px; color:var(--accent); text-decoration:none; }
   .ranks { font-size:12px; color:var(--muted); }
+  .copy-btn { background:transparent; border:1px solid var(--border); color:var(--muted); font-size:12px; padding:3px 9px; border-radius:6px; margin-left:8px; }
+  .copy-btn:hover { border-color:var(--accent); color:var(--text); }
   pre { margin:0; background:var(--code); padding:12px 0; overflow:auto; max-height: 360px;
         font: 13px/1.5 ui-monospace, Consolas, monospace; }
   .ln { display:inline-block; width: 52px; text-align:right; padding-right:12px; color:#484f58; user-select:none; }
@@ -48,20 +56,21 @@
 <body>
 <main>
   <h1>Code<span>Sense</span> AI</h1>
-  <div class="tag">Ask questions about any GitHub repo in plain English. Runs 100% locally, no API keys.</div>
+  <div class="tag">Polyglot semantic &amp; AST code search across 25+ languages. Runs 100% locally, no API keys.</div>
 
   <div class="card">
-    <label for="repo">1. Repository (GitHub URL or local folder)</label>
+    <label for="repo">1. Repository (GitHub URL or local folder — Python, JS/TS, Java, Go, Rust, C/C++, C#, etc.)</label>
     <div class="row">
       <input id="repo" type="text" placeholder="https://github.com/pallets/flask" value="https://github.com/pallets/flask">
       <button id="indexBtn">Index repo</button>
     </div>
     <div class="bar" id="bar"><div></div></div>
     <div class="status" id="indexStatus"></div>
+    <div class="langs" id="langPills"></div>
   </div>
 
   <div class="card">
-    <label for="q">2. Ask a question</label>
+    <label for="q">2. Ask a question in plain English</label>
     <div class="row">
       <input id="q" type="text" placeholder="where is the authentication logic?" disabled>
       <button id="searchBtn" disabled>Search</button>
@@ -78,14 +87,14 @@
   <div class="card answer" id="answer"></div>
   <p class="meta" id="meta"></p>
   <div id="results"></div>
-  <footer>Tree-sitter AST chunking · FastEmbed (bge-small) · ChromaDB · BM25 · Reciprocal Rank Fusion</footer>
+  <footer>Multi-language Tree-sitter AST · FastEmbed (bge-small) · ChromaDB · Code-Aware BM25 · Reciprocal Rank Fusion</footer>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
-let source = null, ollamaReady = false;
+let source = null, ollamaReady = false, selectedLang = null, lastResults = [];
 
-function esc(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function setStatus(text, cls = "") { const el = $("indexStatus"); el.textContent = text; el.className = "status " + cls; }
 
 async function health() {
@@ -98,9 +107,28 @@ async function health() {
   } catch { }
 }
 
+function renderLangPills(languages, total) {
+  const box = $("langPills");
+  const entries = Object.entries(languages || {});
+  if (!entries.length) { box.style.display = "none"; return; }
+  box.style.display = "flex";
+  const allPill = `<span class="pill ${selectedLang === null ? "active" : ""}" data-lang="">All (${total})</span>`;
+  const pills = entries.map(([lang, count]) =>
+    `<span class="pill ${selectedLang === lang ? "active" : ""}" data-lang="${esc(lang)}">${esc(lang)} (${count})</span>`
+  ).join("");
+  box.innerHTML = allPill + pills;
+  box.querySelectorAll(".pill").forEach(p => p.onclick = () => {
+    selectedLang = p.dataset.lang || null;
+    renderLangPills(languages, total);
+    if ($("q").value.trim().length >= 2) doSearch();
+  });
+}
+
 async function indexRepo() {
   source = $("repo").value.trim();
   if (!source) return;
+  selectedLang = null;
+  $("langPills").style.display = "none";
   $("indexBtn").disabled = true; $("q").disabled = $("searchBtn").disabled = true;
   $("bar").style.display = "block"; $("bar").firstElementChild.style.width = "0";
   setStatus("Starting...");
@@ -116,24 +144,35 @@ async function poll() {
   if (s.state === "ready") {
     setStatus(`✓ ${s.message} (${s.seconds}s)`, "ok");
     $("bar").style.display = "none"; $("indexBtn").disabled = false;
+    renderLangPills(s.languages, s.total);
     $("q").disabled = $("searchBtn").disabled = false; $("q").focus();
   } else if (s.state === "error") {
     setStatus("✗ " + s.message, "err"); $("bar").style.display = "none"; $("indexBtn").disabled = false;
   } else { setStatus(s.message + "..."); setTimeout(poll, 1000); }
 }
 
+function copyCode(idx, btn) {
+  const code = lastResults[idx]?.code || "";
+  navigator.clipboard.writeText(code);
+  btn.textContent = "Copied!";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+}
+
 function renderResults(data) {
-  $("meta").textContent = `${data.results.length} results in ${data.latency_ms} ms`;
-  $("results").innerHTML = data.results.map((r, i) => {
+  lastResults = data.results || [];
+  const filterTag = selectedLang ? ` (filtered: ${selectedLang})` : "";
+  $("meta").textContent = `${lastResults.length} results in ${data.latency_ms} ms${filterTag}`;
+  $("results").innerHTML = lastResults.map((r, i) => {
     const lines = r.code.split("\n").map((l, j) =>
       `<span class="ln">${r.start_line + j}</span>${esc(l)}`).join("\n");
     const loc = `${r.file_path}:L${r.start_line}-L${r.end_line}`;
-    const lang = r.language ? `<span class="kind">${esc(r.language)}</span>` : "";
+    const lang = r.language ? `<span class="lang-badge">${esc(r.language)}</span>` : "";
     return `<div class="card result" data-language="${esc(r.language || "")}">
       <div class="rhead">
-        <div><span class="kind">${r.kind}</span>${lang}<span class="rname">[${i + 1}] ${esc(r.name)}</span></div>
+        <div><span class="kind">${esc(r.kind)}</span>${lang}<span class="rname">[${i + 1}] ${esc(r.name)}</span></div>
         <div>${r.url ? `<a class="loc" href="${r.url}" target="_blank">${esc(loc)} ↗</a>` : `<span class="loc">${esc(loc)}</span>`}
-          <span class="ranks"> · meaning #${r.dense_rank ?? "–"} · keyword #${r.bm25_rank ?? "–"}</span></div>
+          <span class="ranks"> · meaning #${r.dense_rank ?? "–"} · keyword #${r.bm25_rank ?? "–"}</span>
+          <button class="copy-btn" onclick="copyCode(${i}, this)">Copy</button></div>
       </div>
       ${r.docstring ? `<div class="doc">${esc(r.docstring)}</div>` : ""}
       <pre>${lines}</pre></div>`;
@@ -143,7 +182,11 @@ function renderResults(data) {
 async function doSearch() {
   const query = $("q").value.trim();
   if (query.length < 2) return;
-  const body = JSON.stringify({ source, query, k: 5, rerank: $("rerank").checked });
+  const body = JSON.stringify({
+    source, query, k: 5,
+    rerank: $("rerank").checked,
+    language: selectedLang,
+  });
   const headers = {"Content-Type": "application/json"};
   $("searchBtn").disabled = true; $("meta").textContent = "Searching...";
   $("answer").style.display = "none"; $("answer").textContent = "";
@@ -154,7 +197,6 @@ async function doSearch() {
       if (!r.ok) throw new Error(data.detail);
       renderResults(data);
     } else {
-      // Server-Sent Events over POST: read the stream manually.
       const r = await fetch("/api/ask", { method: "POST", headers, body });
       if (!r.ok) throw new Error((await r.json()).detail);
       const reader = r.body.getReader(), dec = new TextDecoder();

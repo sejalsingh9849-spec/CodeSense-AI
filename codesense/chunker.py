@@ -1,16 +1,19 @@
-"""Phase 2: Tree-sitter AST chunker.
+"""Phase 2: Multi-language Tree-sitter AST chunker.
 
-Splits source files into meaningful pieces (functions, classes, methods, types)
-instead of cutting every N characters. Each chunk keeps its context: language,
-file path, parent class, signature, docstring and exact line numbers.
+Splits source files across 18+ programming languages into meaningful symbols
+(functions, classes, methods, interfaces/types, HTTP routes, Markdown sections)
+instead of cutting every N characters. Each chunk preserves language, file path,
+qualified parent name, signature, docstring/comments, imports, and exact 1-based
+line numbers matching the source file.
 """
 from __future__ import annotations
 
+import importlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tree_sitter import Node, Parser
+from tree_sitter import Language, Node, Parser
 
 try:  # tree-sitter-language-pack < 2.x
     from tree_sitter_language_pack import get_parser as _pack_get_parser
@@ -24,17 +27,18 @@ except ImportError:
 
 from codesense.ingest import LANGUAGE_EXTENSIONS, SPECIAL_FILENAMES, SourceFile
 
-MAX_CHUNK_LINES = 120   # very long classes get split into their methods instead
+MAX_CHUNK_LINES = 120          # large classes/modules split cleanly above this
 FALLBACK_CHUNK_LINES = 80
 FALLBACK_OVERLAP_LINES = 15
+MAX_FALLBACK_CHARS = 4000      # safety cap against ultra-wide lines
 
 
 @dataclass
 class CodeChunk:
     id: str                 # "path::Class.method"
     file_path: str
-    kind: str               # "function" | "method" | "class" | "module"
-    name: str               # qualified name, e.g. "OAuth2PasswordBearer.__call__"
+    kind: str               # "function" | "method" | "class" | "type" | "route" | "section" | "module" | "fragment"
+    name: str               # qualified name, e.g. "OAuth2PasswordBearer.__call__" or "GET /listings"
     signature: str          # first line, e.g. "def login(user, password):"
     docstring: str
     start_line: int         # 1-based, inclusive
@@ -44,24 +48,21 @@ class CodeChunk:
     language: str = "text"
 
     def embedding_text(self) -> str:
-      header = (
-        f"# Language: {self.language}\n"
-        f"# File: {self.file_path}\n"
-        f"# {self.kind}: {self.name}\n"
-    )
-
-      if self.docstring:
-        header += f"# Doc: {self.docstring[:300]}\n"
-
-      return header + self.code
+        """Context header + code so the embedding model knows language, file, and symbol."""
+        header = (
+            f"# Language: {self.language}\n"
+            f"# File: {self.file_path}\n"
+            f"# {self.kind}: {self.name}\n"
+        )
+        if self.docstring:
+            header += f"# Doc: {self.docstring[:300]}\n"
+        return header + self.code
 
 
 # ---------------------------------------------------------------------------
 # Language configuration
 # ---------------------------------------------------------------------------
 
-# Some language names used by codesense.ingest differ from the grammar names
-# exposed by tree-sitter-language-pack.
 LANGUAGE_ALIASES = {
     "c_sharp": "csharp",
     "c#": "csharp",
@@ -71,15 +72,17 @@ LANGUAGE_ALIASES = {
     "mjs": "javascript",
     "cjs": "javascript",
     "ts": "typescript",
+    "mts": "typescript",
+    "cts": "typescript",
     "shell": "bash",
     "sh": "bash",
+    "zsh": "bash",
     "yml": "yaml",
     "md": "markdown",
+    "mdx": "markdown",
     "docker": "dockerfile",
 }
 
-# Each language maps to its own Tree-sitter node types.  Do not assume Python's
-# `function_definition` / `class_definition` exist in every grammar.
 SYMBOL_NODE_TYPES: dict[str, dict[str, set[str]]] = {
     "python": {
         "function": {"function_definition"},
@@ -133,7 +136,7 @@ SYMBOL_NODE_TYPES: dict[str, dict[str, set[str]]] = {
             "generator_function_declaration",
             "generator_function",
         },
-        "class": {"class_declaration"},
+        "class": {"class_declaration", "abstract_class_declaration"},
         "method": {"method_definition"},
         "type": {
             "interface_declaration",
@@ -208,7 +211,7 @@ SYMBOL_NODE_TYPES: dict[str, dict[str, set[str]]] = {
             "operator_declaration",
         },
         "type": set(),
-        "container": {"namespace_declaration"},
+        "container": {"namespace_declaration", "file_scoped_namespace_declaration"},
     },
     "ruby": {
         "function": {"method", "singleton_method"},
@@ -279,9 +282,15 @@ SYMBOL_NODE_TYPES: dict[str, dict[str, set[str]]] = {
         "type": set(),
         "container": set(),
     },
+    "bash": {
+        "function": {"function_definition"},
+        "class": set(),
+        "method": set(),
+        "type": set(),
+        "container": set(),
+    },
 }
 
-# Per-language field names, wrapper nodes, body child types and import nodes.
 LANGUAGE_FIELDS: dict[str, dict[str, object]] = {
     "python": {
         "wrapper": {"decorated_definition"},
@@ -300,7 +309,7 @@ LANGUAGE_FIELDS: dict[str, dict[str, object]] = {
         "method_containers": set(),
     },
     "typescript": {
-        "wrapper": {"export_statement", "expression_statement"},
+        "wrapper": {"export_statement"},
         "name_field": "name",
         "body_field": "body",
         "name_types": {"identifier", "type_identifier", "property_identifier"},
@@ -313,7 +322,7 @@ LANGUAGE_FIELDS: dict[str, dict[str, object]] = {
         "method_containers": set(),
     },
     "tsx": {
-        "wrapper": {"export_statement", "expression_statement"},
+        "wrapper": {"export_statement"},
         "name_field": "name",
         "body_field": "body",
         "name_types": {"identifier", "type_identifier", "property_identifier"},
@@ -464,6 +473,14 @@ LANGUAGE_FIELDS: dict[str, dict[str, object]] = {
         "body_types": {"block"},
         "method_containers": set(),
     },
+    "bash": {
+        "wrapper": set(),
+        "name_field": "name",
+        "body_field": "body",
+        "name_types": {"word"},
+        "body_types": {"compound_statement"},
+        "method_containers": set(),
+    },
 }
 
 IMPORT_NODE_TYPES: dict[str, set[str]] = {
@@ -485,18 +502,43 @@ IMPORT_NODE_TYPES: dict[str, set[str]] = {
     "ruby": set(),
     "lua": set(),
     "elixir": set(),
+    "bash": set(),
 }
 
 IMPORT_CONTAINER_TYPES: dict[str, set[str]] = {
     "kotlin": {"import_list"},
 }
 
-_IGNORED_LEFTOVER_TYPES = {
+# Tree-sitter comment node names vary across grammars (Java/Rust/C#/Kotlin use line_comment & block_comment).
+_COMMENT_TYPES = {
     "comment",
+    "line_comment",
+    "block_comment",
+    "multiline_comment",
+    "doc_comment",
+    "documentation_comment",
+}
+
+# Attributes/annotations that may sit between a doc comment and its symbol.
+_ATTR_SIBLING_TYPES = {
+    "attribute_item",
+    "inner_attribute_item",
+    "attribute",
+    "decorator",
+    "annotation",
+}
+
+_IGNORED_LEFTOVER_TYPES = _COMMENT_TYPES | {
     "php_tag",
     "namespace_definition",
     "package_declaration",
 }
+
+_JS_HTTP_METHODS = {
+    "get", "post", "put", "delete", "patch", "options", "head", "all", "use",
+}
+
+_MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 
 _PARSER_CACHE: dict[str, Parser | None] = {}
 
@@ -538,23 +580,31 @@ def _language_for_file(f: SourceFile) -> str:
 
 
 def _get_parser(language: str) -> Parser | None:
-    """Return a cached Tree-sitter parser, or None when no grammar exists."""
+    """Return a cached Tree-sitter parser, or None when no AST symbol rules exist."""
     lang = _normalize_language(language)
+    if lang not in SYMBOL_NODE_TYPES:
+        return None
     if lang in _PARSER_CACHE:
         return _PARSER_CACHE[lang]
 
     parser: Parser | None = None
-    if lang and lang != "text":
-        if _pack_get_parser is not None:
-            try:
-                parser = _pack_get_parser(lang)
-            except Exception:
-                parser = None
-        if parser is None and _pack_get_language is not None:
-            try:
-                parser = Parser(_pack_get_language(lang))
-            except Exception:
-                parser = None
+    if _pack_get_parser is not None:
+        try:
+            parser = _pack_get_parser(lang)
+        except Exception:
+            parser = None
+    if parser is None and _pack_get_language is not None:
+        try:
+            parser = Parser(_pack_get_language(lang))
+        except Exception:
+            parser = None
+    # Fallback to standalone grammar wheel (e.g. tree_sitter_python) if installed.
+    if parser is None:
+        try:
+            mod = importlib.import_module(f"tree_sitter_{lang}")
+            parser = Parser(Language(mod.language()))
+        except Exception:
+            parser = None
 
     _PARSER_CACHE[lang] = parser
     return parser
@@ -586,7 +636,7 @@ def _unwrap(node: Node, language: str) -> Node | None:
         if inner is None:
             candidates = [
                 c for c in current.named_children
-                if c.type not in {"type_parameter_list", "template_parameter_list"}
+                if c.type not in {"type_parameter_list", "template_parameter_list", "decorator"}
             ]
             inner = candidates[-1] if candidates else None
         if inner is None:
@@ -610,10 +660,10 @@ def _body_node(node: Node, language: str) -> Node | None:
     return body
 
 
-def _contains_type(node: Node, node_type: str) -> bool:
-    if node.type == node_type:
+def _contains_any_type(node: Node, node_types: set[str]) -> bool:
+    if node.type in node_types:
         return True
-    return any(_contains_type(child, node_type) for child in node.named_children)
+    return any(_contains_any_type(child, node_types) for child in node.named_children)
 
 
 def _declarator_name(node: Node | None) -> str:
@@ -659,7 +709,6 @@ def _node_name(node: Node, language: str) -> str:
     lang = _normalize_language(language)
     fields = _fields(lang)
 
-    # Go methods need the receiver type as a prefix: `func (t T) M()` -> T.M
     if lang == "go" and node.type == "method_declaration":
         receiver = node.child_by_field_name("receiver")
         recv_type = _go_receiver_type(receiver)
@@ -704,7 +753,6 @@ def _node_name(node: Node, language: str) -> str:
         if child.type in name_types:
             return _text(child).strip()
 
-    # Last resort: look one level down for a named field or known name type.
     for child in node.named_children:
         if name_field:
             nested = child.child_by_field_name(str(name_field))
@@ -725,7 +773,7 @@ def _qualify(prefix: str | None, name: str) -> str:
 
 
 def _docstring(defn: Node, language: str, body: Node | None) -> str:
-    """First Python docstring, or a leading comment for other languages."""
+    """First Python docstring literal if present."""
     lang = _normalize_language(language)
     if lang == "python" and body is not None and body.named_children:
         first = body.named_children[0]
@@ -738,24 +786,57 @@ def _docstring(defn: Node, language: str, body: Node | None) -> str:
     return ""
 
 
-def _leading_comment(node: Node) -> str:
-    parts: list[str] = []
-    prev = node.prev_named_sibling
-    while prev is not None and prev.type == "comment":
-        parts.append(_text(prev))
-        prev = prev.prev_named_sibling
-    if not parts:
-        return ""
-    text = "\n".join(reversed(parts)).strip()
+def _clean_comment_text(raw: str) -> str:
+    text = raw.strip()
     text = re.sub(r"^/\*+|\*+/$", "", text, flags=re.S)
     text = re.sub(r"(?m)^\s*\*\s?", "", text)
-    text = re.sub(r"(?m)^\s*//+\s?", "", text)
+    text = re.sub(r"(?m)^\s*(?:///+|//!|//+|#+|--+)\s?", "", text)
     return text.strip()[:500]
+
+
+def _leading_comment(node: Node) -> str:
+    """Extract JSDoc, Javadoc, Rust `///`, C/C++/C#, or `#` doc comments above or inside a symbol."""
+    parts: list[str] = []
+    prev = node.prev_named_sibling
+    # Walk past attributes/annotations (e.g. Java annotations, Rust attributes)
+    while prev is not None and prev.type in (_COMMENT_TYPES | _ATTR_SIBLING_TYPES):
+        if prev.type in _COMMENT_TYPES:
+            # Only attach comments directly touching the symbol/attribute (no blank-line gap)
+            next_sib = prev.next_named_sibling
+            if next_sib is not None and (next_sib.start_point[0] - prev.end_point[0]) > 1:
+                break
+            parts.append(_text(prev))
+        prev = prev.prev_named_sibling
+    if parts:
+        return _clean_comment_text("\n".join(reversed(parts)))
+
+    # Some grammars (e.g. tree-sitter-rust `attributes`) nest `///` doc comments as leading children.
+    child_docs: list[str] = []
+    for child in node.named_children:
+        if child.type in _COMMENT_TYPES:
+            child_docs.append(_text(child))
+        elif child.type in (_ATTR_SIBLING_TYPES | {"attributes", "modifiers"}):
+            for line in _text(child).splitlines():
+                s = line.strip()
+                if s.startswith(("///", "//!", "/**")):
+                    child_docs.append(s)
+        else:
+            break
+    if child_docs:
+        return _clean_comment_text("\n".join(child_docs))
+    return ""
 
 
 # ---------------------------------------------------------------------------
 # Imports and symbols
 # ---------------------------------------------------------------------------
+
+def _is_commonjs_require(node: Node) -> bool:
+    if node.type not in {"lexical_declaration", "variable_declaration"}:
+        return False
+    text = _text(node)
+    return "require(" in text and "\n" not in text.strip()
+
 
 def _extract_imports(root: Node, language: str) -> list[str]:
     lang = _normalize_language(language)
@@ -770,6 +851,8 @@ def _extract_imports(root: Node, language: str) -> list[str]:
             for child in node.named_children:
                 if child.type in import_types:
                     imports.append(_text(child).strip())
+        elif lang in {"javascript", "typescript", "tsx"} and _is_commonjs_require(node):
+            imports.append(_text(node).strip())
         elif lang == "ruby" and node.type == "call":
             text = _text(node).strip()
             if text.startswith(("require ", "require_relative ", "load ")):
@@ -800,8 +883,6 @@ def _kind_for(defn: Node, language: str, config: dict[str, set[str]],
     if node_type in config.get("method", set()):
         if inside_class:
             return "method"
-        # Node types that are *always* methods (e.g. Go method_declaration,
-        # Java constructor_declaration) are not in the "function" set.
         if node_type not in config.get("function", set()):
             return "method"
         return "function"
@@ -810,13 +891,80 @@ def _kind_for(defn: Node, language: str, config: dict[str, set[str]],
     if node_type in config.get("container", set()):
         return "container"
 
-    # C++ out-of-line/in-class method declarations: `void m();`
     if lang == "cpp" and node_type == "field_declaration":
         declarator = defn.child_by_field_name("declarator")
-        if declarator is not None and _contains_type(
-            declarator, "function_declarator"
+        if declarator is not None and _contains_any_type(
+            declarator, {"function_declarator"}
         ):
             return "method" if inside_class else "function"
+
+    return None
+
+
+def _extract_js_expression_symbol(
+    node: Node,
+    defn: Node,
+    config: dict[str, set[str]],
+    file_path: str,
+    prefix: str | None,
+    parent: str | None,
+    inside_class: bool,
+    top: Node,
+) -> _Symbol | None:
+    """Handle CommonJS exports (`module.exports = fn`) and Express/router HTTP routes."""
+    if defn.type != "expression_statement" or not defn.named_children:
+        return None
+    expr = defn.named_children[0]
+    fn_types = config.get("function", set())
+
+    # 1. CommonJS exported function/class: `module.exports = (fn) => ...` or `exports.login = ...`
+    if expr.type == "assignment_expression":
+        left = expr.child_by_field_name("left")
+        right = expr.child_by_field_name("right")
+        left_text = _text(left).strip()
+        if right is not None and left_text.startswith(("module.exports", "exports.")):
+            is_fn = right.type in fn_types
+            is_cls = right.type in config.get("class", set())
+            if is_fn or is_cls:
+                if left_text in {"module.exports", "exports"}:
+                    explicit_name = _text(right.child_by_field_name("name")).strip()
+                    name = explicit_name or Path(file_path).stem
+                else:
+                    name = left_text.split(".")[-1]
+                return _Symbol(
+                    outer=node,
+                    defn=right,
+                    kind="class" if is_cls else ("method" if inside_class else "function"),
+                    name=_qualify(prefix, name),
+                    parent=parent,
+                    top=top,
+                )
+
+    # 2. Top-level HTTP route / middleware handlers: `app.get("/listings", ...)`
+    if not inside_class and expr.type == "call_expression":
+        callee = expr.child_by_field_name("function")
+        args = expr.child_by_field_name("arguments")
+        if callee is not None and callee.type == "member_expression" and args is not None:
+            obj = _text(callee.child_by_field_name("object")).strip()
+            prop = _text(callee.child_by_field_name("property")).strip().lower()
+            if prop in _JS_HTTP_METHODS and _contains_any_type(args, fn_types):
+                route_path = ""
+                if args.named_children and args.named_children[0].type in {"string", "template_string"}:
+                    route_path = _text(args.named_children[0]).strip("\"'` ")
+                if prop == "use":
+                    name = f"{obj}.use {route_path}".strip()
+                elif route_path:
+                    name = f"{prop.upper()} {route_path}"
+                else:
+                    return None
+                return _Symbol(
+                    outer=node,
+                    defn=expr,
+                    kind="route",
+                    name=name,
+                    parent=parent,
+                    top=top,
+                )
 
     return None
 
@@ -824,35 +972,57 @@ def _kind_for(defn: Node, language: str, config: dict[str, set[str]],
 def _collect_symbols(node: Node, language: str, config: dict[str, set[str]],
                      symbols: list[_Symbol], parent: str | None,
                      prefix: str | None, inside_class: bool,
-                     top: Node) -> None:
+                     top: Node, file_path: str = "") -> None:
     lang = _normalize_language(language)
     fields = _fields(lang)
     defn = _unwrap(node, lang)
     if defn is None:
         return
 
-    # JS/TS: `const f = () => ...` is a function declaration wrapped in a
-    # lexical_declaration / variable_declarator.
-    if lang in {"javascript", "typescript", "tsx"} and defn.type in {
-        "lexical_declaration", "variable_declaration",
-    }:
-        for child in defn.named_children:
-            if child.type != "variable_declarator":
-                continue
-            value = child.child_by_field_name("value")
-            if value is None or value.type not in config.get("function", set()):
-                continue
-            name_node = child.child_by_field_name("name")
-            name = _text(name_node).strip() or "<anonymous>"
-            symbols.append(_Symbol(
-                outer=node,
-                defn=value,
-                kind="method" if inside_class else "function",
-                name=_qualify(prefix, name),
-                parent=parent,
-                top=top,
-            ))
-        return
+    if lang in {"javascript", "typescript", "tsx"}:
+        # `const f = () => ...`
+        if defn.type in {"lexical_declaration", "variable_declaration"}:
+            for child in defn.named_children:
+                if child.type != "variable_declarator":
+                    continue
+                value = child.child_by_field_name("value")
+                if value is None or value.type not in config.get("function", set()):
+                    continue
+                name_node = child.child_by_field_name("name")
+                name = _text(name_node).strip() or "<anonymous>"
+                symbols.append(_Symbol(
+                    outer=node,
+                    defn=value,
+                    kind="method" if inside_class else "function",
+                    name=_qualify(prefix, name),
+                    parent=parent,
+                    top=top,
+                ))
+            return
+
+        # Class arrow-function field: `class C { login = async () => {} }`
+        if inside_class and defn.type in {"field_definition", "public_field_definition"}:
+            value = defn.child_by_field_name("value")
+            if value is not None and value.type in config.get("function", set()):
+                prop = defn.child_by_field_name("property") or defn.child_by_field_name("name")
+                name = _text(prop).strip() or "<anonymous>"
+                symbols.append(_Symbol(
+                    outer=node,
+                    defn=value,
+                    kind="method",
+                    name=_qualify(prefix, name),
+                    parent=parent,
+                    top=top,
+                ))
+            return
+
+        # CommonJS `module.exports = ...` and Express `app.get("/path", ...)`
+        js_sym = _extract_js_expression_symbol(
+            node, defn, config, file_path, prefix, parent, inside_class, top
+        )
+        if js_sym is not None:
+            symbols.append(js_sym)
+            return
 
     kind = _kind_for(defn, lang, config, inside_class)
     if kind is None:
@@ -868,7 +1038,7 @@ def _collect_symbols(node: Node, language: str, config: dict[str, set[str]],
         for child in body.named_children:
             _collect_symbols(
                 child, lang, config, symbols, parent, new_prefix,
-                inside_class or method_container, top,
+                inside_class or method_container, top, file_path,
             )
         return
 
@@ -896,11 +1066,11 @@ def _collect_symbols(node: Node, language: str, config: dict[str, set[str]],
         if body is not None:
             for child in body.named_children:
                 _collect_symbols(
-                    child, lang, config, symbols, qualname, qualname, True, top,
+                    child, lang, config, symbols, qualname, qualname, True, top, file_path,
                 )
 
 
-def _extract_symbols(root: Node, language: str) -> list[_Symbol]:
+def _extract_symbols(root: Node, language: str, file_path: str = "") -> list[_Symbol]:
     lang = _normalize_language(language)
     config = SYMBOL_NODE_TYPES.get(lang)
     if not config:
@@ -910,13 +1080,13 @@ def _extract_symbols(root: Node, language: str) -> list[_Symbol]:
     for top in root.named_children:
         _collect_symbols(
             top, lang, config, symbols, parent=None, prefix=None,
-            inside_class=False, top=top,
+            inside_class=False, top=top, file_path=file_path,
         )
     return symbols
 
 
 # ---------------------------------------------------------------------------
-# Chunk builders
+# Chunk builders (AST, Markdown sections, and line-window fallback)
 # ---------------------------------------------------------------------------
 
 def _make_chunk(f: SourceFile, outer: Node, defn: Node, kind: str,
@@ -928,22 +1098,31 @@ def _make_chunk(f: SourceFile, outer: Node, defn: Node, kind: str,
     if not docstring:
         docstring = _leading_comment(outer)
 
-    if end_node is not None and end_node.end_byte > outer.end_byte:
-        raw = f.content.encode("utf-8")
-        code = raw[outer.start_byte:end_node.end_byte].decode(
-            "utf-8", errors="replace"
-        )
-        end_line = end_node.end_point[0] + 1
-    else:
-        code = _text(outer)
-        end_line = outer.end_point[0] + 1
+    # Include preceding attributes (e.g. Rust #[tokio::main]) in code span if immediately attached.
+    start_node = outer
+    prev = outer.prev_named_sibling
+    while prev is not None and prev.type in _ATTR_SIBLING_TYPES:
+        if start_node.start_point[0] - prev.end_point[0] > 1:
+            break
+        start_node = prev
+        prev = prev.prev_named_sibling
+
+    raw = f.content.encode("utf-8")
+    final_end_node = end_node if (end_node is not None and end_node.end_byte > outer.end_byte) else outer
+    code = raw[start_node.start_byte:final_end_node.end_byte].decode("utf-8", errors="replace")
+    start_line = start_node.start_point[0] + 1
+    end_line = final_end_node.end_point[0] + 1
 
     sig_node = defn
     if outer.type in {
-        "lexical_declaration", "variable_declarator", "export_statement",
-    } and defn.type in {"arrow_function", "function_expression"}:
+        "lexical_declaration", "variable_declarator", "export_statement", "expression_statement",
+    } and defn.type in {"arrow_function", "function_expression", "call_expression"}:
         sig_node = outer
-    signature = _text(sig_node).split("\n", 1)[0].strip()
+    sig_lines = [ln.strip() for ln in _text(sig_node).splitlines() if ln.strip()]
+    signature = next(
+        (ln for ln in sig_lines if not ln.startswith(("//", "/*", "*", "#[", "@"))),
+        sig_lines[0] if sig_lines else "",
+    )
 
     return CodeChunk(
         id=f"{f.path}::{qualname}",
@@ -952,7 +1131,7 @@ def _make_chunk(f: SourceFile, outer: Node, defn: Node, kind: str,
         name=qualname,
         signature=signature,
         docstring=docstring,
-        start_line=outer.start_point[0] + 1,
+        start_line=start_line,
         end_line=end_line,
         code=code,
         imports=imports,
@@ -960,18 +1139,72 @@ def _make_chunk(f: SourceFile, outer: Node, defn: Node, kind: str,
     )
 
 
+def _chunk_markdown_file(f: SourceFile) -> list[CodeChunk]:
+    """Split Markdown docs by `#` headings into clean section chunks."""
+    lines = f.content.splitlines()
+    if not lines:
+        return []
+
+    sections: list[tuple[str, int, int]] = []
+    cur_title = Path(f.path).stem
+    cur_start = 1
+
+    for idx, line in enumerate(lines, 1):
+        m = _MD_HEADING_RE.match(line)
+        if m and idx > cur_start:
+            body_lines = [ln for ln in lines[cur_start - 1:idx - 1] if ln.strip() and not _MD_HEADING_RE.match(ln)]
+            if body_lines:
+                sections.append((cur_title, cur_start, idx - 1))
+                cur_title = m.group(2).strip()
+                cur_start = idx
+            else:
+                # Heading with no body before a subheading: combine titles cleanly
+                cur_title = f"{cur_title} — {m.group(2).strip()}"
+        elif m and idx == cur_start:
+            cur_title = m.group(2).strip()
+    sections.append((cur_title, cur_start, len(lines)))
+
+    chunks: list[CodeChunk] = []
+    step = FALLBACK_CHUNK_LINES - FALLBACK_OVERLAP_LINES
+    for title, s_line, e_line in sections:
+        for sub_start in range(s_line, e_line + 1, step):
+            sub_end = min(sub_start + FALLBACK_CHUNK_LINES - 1, e_line)
+            code = "\n".join(lines[sub_start - 1:sub_end])
+            if code.strip():
+                chunks.append(
+                    CodeChunk(
+                        id=f"{f.path}::{title}",
+                        file_path=f.path,
+                        kind="section",
+                        name=title,
+                        signature=lines[sub_start - 1].strip()[:120],
+                        docstring="",
+                        start_line=sub_start,
+                        end_line=sub_end,
+                        code=code[:MAX_FALLBACK_CHARS],
+                        language=f.language or "markdown",
+                    )
+                )
+            if sub_end >= e_line:
+                break
+    return _deduplicate_ids(chunks)
+
+
 def _fallback_chunk_file(f: SourceFile) -> list[CodeChunk]:
-    """Overlapping line-range fallback used when no grammar exists or parsing fails."""
+    """Overlapping line-range fallback used when no AST symbol grammar exists."""
     lines = f.content.splitlines()
     chunks: list[CodeChunk] = []
     if not lines:
         return chunks
 
+    lang = f.language or "text"
     step = FALLBACK_CHUNK_LINES - FALLBACK_OVERLAP_LINES
     for start in range(0, len(lines), step):
         end = min(start + FALLBACK_CHUNK_LINES, len(lines))
         code = "\n".join(lines[start:end])
         if code.strip():
+            if len(code) > MAX_FALLBACK_CHARS:
+                code = code[:MAX_FALLBACK_CHARS]
             idx = len(chunks)
             chunks.append(
                 CodeChunk(
@@ -984,7 +1217,7 @@ def _fallback_chunk_file(f: SourceFile) -> list[CodeChunk]:
                     start_line=start + 1,
                     end_line=end,
                     code=code,
-                    language=f.language,
+                    language=lang,
                 )
             )
         if end == len(lines):
@@ -992,9 +1225,98 @@ def _fallback_chunk_file(f: SourceFile) -> list[CodeChunk]:
     return chunks
 
 
+def _emit_leftover_blocks(
+    f: SourceFile,
+    root: Node,
+    consumed_tops: set[int],
+    imports: list[str],
+    language: str,
+) -> list[CodeChunk]:
+    """Group contiguous module-level statements with exact line numbers, sub-splitting huge blocks."""
+    lang_key = _normalize_language(language)
+    import_types = IMPORT_NODE_TYPES.get(lang_key, set())
+    container_types = IMPORT_CONTAINER_TYPES.get(lang_key, set())
+    file_lines = f.content.splitlines()
+
+    groups: list[list[Node]] = []
+    current_group: list[Node] = []
+
+    for node in root.named_children:
+        if id(node) in consumed_tops:
+            if current_group:
+                groups.append(current_group)
+                current_group = []
+            continue
+        if (
+            node.type in import_types
+            or node.type in container_types
+            or node.type in _IGNORED_LEFTOVER_TYPES
+            or node.type in _ATTR_SIBLING_TYPES
+            or (lang_key in {"javascript", "typescript", "tsx"} and _is_commonjs_require(node))
+        ):
+            continue
+        current_group.append(node)
+
+    if current_group:
+        groups.append(current_group)
+
+    module_chunks: list[CodeChunk] = []
+    step = MAX_CHUNK_LINES - FALLBACK_OVERLAP_LINES
+
+    for group in groups:
+        g_start = group[0].start_point[0] + 1
+        g_end = group[-1].end_point[0] + 1
+        raw_slice = "\n".join(file_lines[g_start - 1:g_end])
+        non_empty = [ln for ln in raw_slice.splitlines() if ln.strip()]
+        # Keep meaningful module blocks (e.g. Mongoose schemas, app config, constants)
+        if len(non_empty) < 2 and len(raw_slice.strip()) < 40:
+            continue
+
+        for sub_start in range(g_start, g_end + 1, step):
+            sub_end = min(sub_start + MAX_CHUNK_LINES - 1, g_end)
+            code = "\n".join(file_lines[sub_start - 1:sub_end])
+            if code.strip():
+                module_chunks.append(
+                    CodeChunk(
+                        id=f"{f.path}::<module>",
+                        file_path=f.path,
+                        kind="module",
+                        name="<module>",
+                        signature=non_empty[0].strip()[:120] if non_empty else "",
+                        docstring="",
+                        start_line=sub_start,
+                        end_line=sub_end,
+                        code=code,
+                        imports=imports,
+                        language=language,
+                    )
+                )
+            if sub_end >= g_end:
+                break
+
+    return module_chunks
+
+
+def _deduplicate_ids(chunks: list[CodeChunk]) -> list[CodeChunk]:
+    seen: dict[str, int] = {}
+    for chunk in chunks:
+        base_id = chunk.id
+        if base_id in seen:
+            seen[base_id] += 1
+            chunk.id = f"{base_id}#{seen[base_id]}"
+        else:
+            seen[base_id] = 1
+    return chunks
+
+
 def chunk_file(f: SourceFile) -> list[CodeChunk]:
+    language = _language_for_file(f)
+    norm_lang = _normalize_language(language)
+
+    if norm_lang == "markdown":
+        return _chunk_markdown_file(f)
+
     try:
-        language = _language_for_file(f)
         parser = _get_parser(language)
         if parser is None:
             return _fallback_chunk_file(f)
@@ -1006,7 +1328,7 @@ def chunk_file(f: SourceFile) -> list[CodeChunk]:
         return _fallback_chunk_file(f)
 
     imports = _extract_imports(root, language)
-    symbols = _extract_symbols(root, language)
+    symbols = _extract_symbols(root, language, f.path)
 
     children: dict[str, list[_Symbol]] = {}
     for sym in symbols:
@@ -1046,53 +1368,13 @@ def chunk_file(f: SourceFile) -> list[CodeChunk]:
         if sym.parent is None:
             emit_symbol(sym)
 
-    # Keep meaningful module-level code (config, app setup, routes) as one chunk.
     consumed_tops = {id(sym.top) for sym in symbols if sym.top is not None}
-    lang_key = _normalize_language(language)
-    import_types = IMPORT_NODE_TYPES.get(lang_key, set())
-    container_types = IMPORT_CONTAINER_TYPES.get(lang_key, set())
-    leftover: list[Node] = []
-    for node in root.named_children:
-        if id(node) in consumed_tops:
-            continue
-        if node.type in import_types or node.type in container_types:
-            continue
-        if node.type in _IGNORED_LEFTOVER_TYPES:
-            continue
-        leftover.append(node)
-
-    if leftover:
-        code = "\n".join(_text(node) for node in leftover)
-        if len(code.strip().splitlines()) >= 3:
-            chunks.append(CodeChunk(
-                id=f"{f.path}::<module>",
-                file_path=f.path,
-                kind="module",
-                name="<module>",
-                signature="",
-                docstring="",
-                start_line=leftover[0].start_point[0] + 1,
-                end_line=leftover[-1].end_point[0] + 1,
-                code=code,
-                imports=imports,
-                language=language,
-            ))
+    chunks.extend(_emit_leftover_blocks(f, root, consumed_tops, imports, language))
 
     if not chunks and f.content.strip():
         return _fallback_chunk_file(f)
 
-    # Overloaded methods (Java/C#/C++/TS) can share a qualified name. Keep
-    # chunk ids unique because the search index uses them as primary keys.
-    seen: dict[str, int] = {}
-    for chunk in chunks:
-        base_id = chunk.id
-        if base_id in seen:
-            seen[base_id] += 1
-            chunk.id = f"{base_id}#{seen[base_id]}"
-        else:
-            seen[base_id] = 1
-
-    return chunks
+    return _deduplicate_ids(chunks)
 
 
 def chunk_repo(files: list[SourceFile]) -> list[CodeChunk]:
@@ -1113,6 +1395,7 @@ if __name__ == "__main__":
     repo = load_repo(sys.argv[1])
     chunks = chunk_repo(repo.files)
     print(f"{repo.name}: {len(repo.files)} files -> {len(chunks)} chunks")
-    print(dict(Counter(c.kind for c in chunks)))
-    for c in chunks[:8]:
-        print(f"  {c.file_path}:L{c.start_line}-L{c.end_line}  [{c.kind}] {c.name}")
+    print("Kinds:", dict(Counter(c.kind for c in chunks)))
+    print("Languages:", dict(Counter(c.language for c in chunks)))
+    for c in chunks[:10]:
+        print(f"  {c.file_path}:L{c.start_line}-L{c.end_line}  [{c.language}:{c.kind}] {c.name}")

@@ -40,14 +40,30 @@ def ollama_status(model: str = OLLAMA_MODEL) -> dict:
     return {"available": True, "model_installed": installed, "models": models}
 
 
+_HASH_COMMENT_LANGS = {"python", "ruby", "bash", "yaml", "toml", "dockerfile", "make", "perl", "r", "elixir"}
+
+
+def _truncation_marker(language: str) -> str:
+    lang = (language or "").lower()
+    if lang in {"html", "xml", "markdown"}:
+        return "\n<!-- ... (truncated) -->"
+    if lang in {"css", "scss"}:
+        return "\n/* ... (truncated) */"
+    if lang in {"sql", "lua", "haskell"}:
+        return "\n-- ... (truncated)"
+    if lang in _HASH_COMMENT_LANGS:
+        return "\n# ... (truncated)"
+    return "\n// ... (truncated)"
+
+
 def build_prompt(query: str, results: list[SearchResult]) -> str:
     parts = []
     for i, r in enumerate(results, 1):
         c = r.chunk
-        code = c.code if len(c.code) <= MAX_CODE_CHARS else c.code[:MAX_CODE_CHARS] + "\n# ... (truncated)"
+        code = c.code if len(c.code) <= MAX_CODE_CHARS else c.code[:MAX_CODE_CHARS] + _truncation_marker(c.language)
         parts.append(
             f"[{i}] {c.file_path}:L{c.start_line}-L{c.end_line} "
-            f"({c.kind} {c.name})\n"
+            f"({c.language} {c.kind} {c.name})\n"
             f"```{c.language}\n{code}\n```"
         )
     return "Sources:\n\n" + "\n\n".join(parts) + f"\n\nQuestion: {query}"

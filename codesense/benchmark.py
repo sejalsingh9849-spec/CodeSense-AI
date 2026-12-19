@@ -45,38 +45,58 @@ STAYSCAPE_BENCHMARK_REPO = (
     "https://github.com/sejalsingh9849-spec/StayScape"
 )
 
-# Separate JavaScript benchmark. These ground-truth symbols belong to
-# StayScape itself; none of Flask's Python symbols are reused here.
+# Separate JavaScript/Express benchmark on StayScape (functions, classes,
+# CommonJS exports, Mongoose schemas, and individual Express HTTP routes).
 STAYSCAPE_BENCHMARK: list[EvalCase] = [
     EvalCase(
-        "connect to MongoDB and start the Express application",
+        "connect to MongoDB database using MONGO_URI",
         "app.js",
         "main",
     ),
     EvalCase(
-        "initialize the database with sample listing data",
+        "seed and initialize the database with sample listing data",
         "init/index.js",
         "initDB",
     ),
     EvalCase(
-        "custom Express error carrying a status code and message",
+        "custom ExpressError class with HTTP statusCode and message",
         "utils/ExpressError.js",
         "ExpressError",
     ),
     EvalCase(
-        "Mongoose listing schema with title description image price location",
+        "Mongoose listing schema with title description image price location country",
         "models/listing.js",
         "<module>",
     ),
     EvalCase(
-        "Express routes to list create update and delete listings",
-        "app.js",
-        "<module>",
+        "wrap async Express route handlers and forward rejected promises to next",
+        "utils/wrapAsync.js",
+        "wrapAsync",
     ),
     EvalCase(
-        "wrap async route handlers and forward errors to next middleware",
-        "utils/wrapAsync.js",
-        "<module>",
+        "GET route to fetch all listings and render listings index page",
+        "app.js",
+        "GET /listings",
+    ),
+    EvalCase(
+        "POST route to validate and save a newly created listing",
+        "app.js",
+        "POST /listings",
+    ),
+    EvalCase(
+        "PUT route to update an existing listing by id in MongoDB",
+        "app.js",
+        "PUT /listings/:id",
+    ),
+    EvalCase(
+        "DELETE route to remove a listing by id using findByIdAndDelete",
+        "app.js",
+        "DELETE /listings/:id",
+    ),
+    EvalCase(
+        "Express error handling middleware rendering error.ejs with statusCode",
+        "app.js",
+        "app.use",
     ),
 ]
 
